@@ -371,6 +371,84 @@ def test_nemotron_decision_selection_prefers_accuracy_then_lower_cross_entropy()
     assert selection_value(10**9, 99.0) < selection_value(10**9 - 1, 0.0)
 
 
+def _windows_after(step: int, seed: int, decisions: int, batch: int, total: int) -> list[list[int]]:
+    """Windows the training loop reads after ``step`` completed steps, starting from ``training_position``."""
+    import random
+
+    from nemo_automodel.recipes.decision.train_nemotron_decision import training_position
+
+    epoch, cursor = training_position(step, decisions // batch, batch)
+    order = list(range(decisions))
+    random.Random(seed + epoch).shuffle(order)
+    windows = []
+    for _ in range(step, total):
+        if cursor + batch > len(order):
+            epoch += 1
+            cursor = 0
+            order = list(range(decisions))
+            random.Random(seed + epoch).shuffle(order)
+        windows.append([*order[cursor : cursor + batch], epoch])
+        cursor += batch
+    return windows
+
+
+@pytest.mark.parametrize("decisions,batch", [(8, 4), (10, 4), (12, 3)])
+def test_nemotron_decision_resume_reads_the_windows_of_the_uninterrupted_run(decisions, batch):
+    total = 3 * (decisions // batch) + 1
+    uninterrupted = _windows_after(0, 101, decisions, batch, total)
+    assert len({tuple(window) for window in uninterrupted}) > 1
+    for step in range(total + 1):
+        assert _windows_after(step, 101, decisions, batch, total) == uninterrupted[step:]
+
+
+def _stage(root: Path, step: int, *, resumable: bool = True, incomplete: bool = False) -> Path:
+    path = root / f"step_{step:08d}"
+    path.mkdir(parents=True)
+    (path / "stage.json").write_text("{}")
+    if resumable:
+        (path / "train_state.json").write_text(f'{{"step": {step}}}')
+    if incomplete:
+        (path / ".incomplete").touch()
+    return path
+
+
+def test_nemotron_decision_resumes_from_the_newest_complete_stage(tmp_path):
+    from nemo_automodel.recipes.decision.train_nemotron_decision import latest_resumable_stage, published_stages
+
+    assert latest_resumable_stage(tmp_path / "missing") is None
+    assert latest_resumable_stage(tmp_path) is None
+    _stage(tmp_path, 0)
+    _stage(tmp_path, 10)
+    newest = _stage(tmp_path, 20)
+    _stage(tmp_path, 30, incomplete=True)  # an interrupted save
+    (tmp_path / "step_00000040.reserving-0123").mkdir()  # an interrupted reservation
+    (tmp_path / "LATEST").symlink_to("step_00000030")
+    assert latest_resumable_stage(tmp_path) == newest
+    assert [step for step, _ in published_stages(tmp_path)] == [0, 10, 20]
+
+
+def test_nemotron_decision_refuses_to_resume_past_a_stage_without_training_state(tmp_path):
+    from nemo_automodel.recipes.decision.train_nemotron_decision import latest_resumable_stage
+
+    _stage(tmp_path, 10)
+    _stage(tmp_path, 20, resumable=False)
+    with pytest.raises(ValueError, match="no training state"):
+        latest_resumable_stage(tmp_path)
+
+
+def test_nemotron_decision_rejects_a_nonpositive_save_interval():
+    from nemo_automodel.recipes.decision.train_nemotron_decision import TrainNemotronDecisionRecipe
+
+    recipe = TrainNemotronDecisionRecipe.__new__(TrainNemotronDecisionRecipe)
+    recipe.cfg = {"train.global_batch_size": 2, "train.save_every_steps": 0}
+    recipe.decisions = {"train": [None] * 4}
+    recipe.peft_config = None
+    recipe._get_dp_group_size = lambda: 1
+    recipe._get_dp_rank = lambda: 0
+    with pytest.raises(ValueError, match="save_every_steps"):
+        recipe._train()
+
+
 @pytest.mark.parametrize("batch,world", [(0, 1), (6, 4), (-4, 2)])
 def test_nemotron_decision_rejects_batches_that_do_not_split_over_dp(batch, world):
     from nemo_automodel.recipes.decision.train_nemotron_decision import TrainNemotronDecisionRecipe

@@ -20,7 +20,9 @@ still requires the separate supported GPU test environment.
 
 import json
 import math
+import os
 import random
+import signal
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -342,7 +344,16 @@ def _soft_records() -> list[dict[str, Any]]:
     return records
 
 
-def _read_recipe(output: Path, rank: int, world: int) -> TrainNemotronDecisionRecipe:
+def _read_recipe(
+    output: Path,
+    rank: int,
+    world: int,
+    *,
+    train: dict[str, Any] | None = None,
+    lr_decay_style: str = "constant",
+    adamw: bool = False,
+    validation: bool = False,
+) -> TrainNemotronDecisionRecipe:
     torch.manual_seed(7)
     model = _TinyDecisionModel()
     recipe = TrainNemotronDecisionRecipe.__new__(TrainNemotronDecisionRecipe)
@@ -367,19 +378,30 @@ def _read_recipe(output: Path, rank: int, world: int) -> TrainNemotronDecisionRe
                     "warmup_fraction": 0.0,
                     "max_grad_norm": 0.15,
                     "val_every_steps": 1,
+                    **(train or {}),
                 },
-                "lr_scheduler": {"lr_decay_style": "constant"},
+                "lr_scheduler": {"lr_decay_style": lr_decay_style},
             }
         )
     )
     recipe.checkpointer = CheckpointingConfig(checkpoint_dir=str(output), is_peft=False, save_consolidated=False).build(
         dp_rank=rank, tp_rank=0, pp_rank=0, process_group=dist.group.WORLD
     )
-    recipe.optimizer = [torch.optim.SGD(model.parameters(), lr=0.01)]
+    optimizer = (
+        torch.optim.AdamW(model.parameters(), lr=0.05) if adamw else torch.optim.SGD(model.parameters(), lr=0.01)
+    )
+    recipe.optimizer = [optimizer]
     records = _soft_records()
     recipe.records = {"train": records}
     decisions, skipped = recipe._encode_split(records, train=True)
     recipe.decisions, recipe.skipped = {"train": decisions}, {"train": skipped}
+    if validation:
+        answered = [
+            {**record, "answers": {"q": str(max(range(len(soft)), key=soft.__getitem__))}}
+            for record, soft in zip(records, _SOFT, strict=True)
+        ]
+        recipe.slice_keys = []
+        recipe.decisions["validation"], recipe.skipped["validation"] = recipe._encode_split(answered, train=False)
     recipe.identity = {"base": "tiny", "method": "full", **recipe.reader.identity()}
     return recipe
 
@@ -440,3 +462,131 @@ def test_two_rank_ddp_reads_match_the_single_process_gs1_objective(tmp_path):
     assert json.loads((stage / "stage.json").read_text())["format"] == "token-reader-v1"
     # The stage was saved from the unwrapped model: the HF metadata export found its config.
     assert (stage / "model" / ".hf_metadata" / "config.json").exists()
+
+
+# ------------------------------------------------------------------ resume after preemption
+_RESUME_TRAIN = {
+    "epochs": 2.0,
+    "warmup_fraction": 0.5,
+    "max_grad_norm": 1.0,
+    "val_every_steps": 2,
+    "save_every_steps": 5,
+}
+
+
+def _resume_recipe(output: Path, rank: int) -> TrainNemotronDecisionRecipe:
+    """AdamW with warmup and cosine decay over two epochs: a resume that drops any of that state diverges."""
+    return _read_recipe(output, rank, 2, train=_RESUME_TRAIN, lr_decay_style="cosine", adamw=True, validation=True)
+
+
+def _run(recipe: TrainNemotronDecisionRecipe) -> None:
+    try:
+        recipe.run_train_validation_loop()
+    finally:
+        recipe.checkpointer.close()
+
+
+def _resume_worker(rank: int, rendezvous: str, output: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=45)
+    )
+    try:
+        reference = _resume_recipe(Path(output) / "reference", rank)
+        _run(reference)
+        torch.save(reference.model.module.state_dict(), Path(output) / f"reference{rank}.pt")
+
+        run = Path(output) / "resumed"
+        preempted = _resume_recipe(run, rank)
+        log = preempted._log
+
+        def log_then_preempt(name: str, record: dict[str, Any]) -> None:
+            log(name, record)
+            if rank == 1 and name == "training.jsonl" and record["step"] == 3:
+                os.kill(os.getpid(), signal.SIGTERM)  # one rank's signal stops both
+
+        preempted._log = log_then_preempt
+        _run(preempted)
+        if rank == 0:
+            assert not (run / "selected.json").exists() and not (run / "metrics_test.json").exists()
+            # What a kill during the next step leaves behind: a logged row and a half-written stage.
+            with (run / "training.jsonl").open("a") as handle:
+                handle.write(json.dumps({"step": 4, "loss": 0.0}) + "\n")
+            (run / "step_00000004").mkdir()
+            (run / "step_00000004" / ".incomplete").touch()
+        dist.barrier()
+        resumed = _resume_recipe(run, rank)
+        _run(resumed)
+        torch.save(resumed.model.module.state_dict(), Path(output) / f"resumed{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_preempted_run_resumes_to_the_uninterrupted_result(tmp_path):
+    from nemo_automodel.components.checkpoint.utils import read_checkpoint_pointer
+
+    mp.spawn(_resume_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path)), nprocs=2, join=True)
+    reference, resumed = tmp_path / "reference", tmp_path / "resumed"
+    for rank in range(2):
+        expected = torch.load(tmp_path / f"reference{rank}.pt", weights_only=True)
+        actual = torch.load(tmp_path / f"resumed{rank}.pt", weights_only=True)
+        for name, value in expected.items():
+            torch.testing.assert_close(actual[name], value, atol=1e-6, rtol=1e-6)
+
+    def rows(run: Path, name: str) -> list[dict[str, Any]]:
+        return [
+            {k: v for k, v in json.loads(line).items() if k != "seconds"}
+            for line in (run / name).read_text().splitlines()
+        ]
+
+    assert [row["step"] for row in rows(resumed, "training.jsonl")] == [1, 2, 3, 4]
+    assert rows(resumed, "training.jsonl") == rows(reference, "training.jsonl")
+    assert rows(resumed, "validation.jsonl") == rows(reference, "validation.jsonl")
+    for name in ("selected.json", "metrics_validation.json"):
+        assert json.loads((resumed / name).read_text()) == json.loads((reference / name).read_text())
+    for pointer in ("LATEST", "LOWEST_VAL"):
+        assert read_checkpoint_pointer(resumed, pointer).name == read_checkpoint_pointer(reference, pointer).name
+    # The signal saved step 3, which neither the validation (2) nor the save interval (5) schedules.
+    assert json.loads((resumed / "step_00000003" / "train_state.json").read_text())["step"] == 3
+    assert not (reference / "step_00000003").exists()
+    assert (resumed / "step_00000004" / "optim").is_dir() and not (resumed / "step_00000004" / ".incomplete").exists()
+
+
+def _step_zero_worker(rank: int, rendezvous: str, output: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=1, timeout=timedelta(seconds=45)
+    )
+    try:
+        reference = _resume_recipe(Path(output) / "reference", rank)
+        _run(reference)
+        torch.save(reference.model.module.state_dict(), Path(output) / "reference.pt")
+
+        run = Path(output) / "resumed"
+        started = _resume_recipe(run, rank)
+        try:
+            run.mkdir()
+            stage = run / "step_00000000"
+            # The stage a LoRA run saves before its first step.
+            contract = {
+                "global_batch_size": 4,
+                "seed": 17,
+                "train_decisions": 8,
+                "total_steps": 4,
+                "canonical_fraction": 1.0,
+            }
+            started._save_stage(stage, None, train_state={"step": 0, **contract}, schedulers=[])
+            assert not started.optimizer[0].state and not (stage / "optim").exists()
+        finally:
+            started.checkpointer.close()
+        resumed = _resume_recipe(run, rank)
+        _run(resumed)
+        torch.save(resumed.model.module.state_dict(), Path(output) / "resumed.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_run_resumed_before_its_first_step_matches_a_fresh_run(tmp_path):
+    mp.spawn(_step_zero_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path)), nprocs=1, join=True)
+    expected = torch.load(tmp_path / "reference.pt", weights_only=True)
+    actual = torch.load(tmp_path / "resumed.pt", weights_only=True)
+    for name, value in expected.items():
+        torch.testing.assert_close(actual[name], value, atol=1e-6, rtol=1e-6)

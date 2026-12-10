@@ -173,3 +173,7 @@ probabilities). Stages record a fingerprint of the base checkpoint (its configur
 every weight byte), and `init_from` and the export refuse a stage trained from a different base. The export copies
 the base configuration, decision files, tokenizer and model code unchanged, so the result loads and scores like the
 base checkpoint.
+
+`init_from` loads weights only. Set `train.save_every_steps: N` to make a Nemotron 3.5 Decision run resumable: every
+stage then also holds the optimizer and LR schedule state and the training step, a stage is saved every `N` steps and
+on `SIGTERM`, and relaunching with the same `output_dir` resumes from the newest complete stage.
