@@ -418,6 +418,26 @@ runs/soc/lora/
 A backbone fine-tuning stage holds `model/consolidated/` (a Hugging Face export of the trained weights) instead of the
 adapter.
 
+### Resume an Interrupted Run
+
+`init_from` continues from a stage's weights with a fresh optimizer and LR schedule. To make a run resumable, for
+example on preemptible (spot) instances, set `train.save_every_steps`:
+
+```yaml
+train:
+  save_every_steps: 10   # also save a stage every 10 steps; unset (the default) saves only at validation steps
+```
+
+Every stage of the run then also holds the training step (`train_state.json`) and, from the first trained step on,
+the optimizer and LR schedule state (`optim/`). A stage is saved every `save_every_steps` steps in addition to the validation steps, and on
+`SIGTERM` the current step is saved before the run stops. Relaunch the same command with the same `output_dir`: the run
+resumes from the newest complete stage with the same data order and learning rate schedule, and keeps the validation
+selection of the stages already saved. Stages that an interrupted save left incomplete are skipped and rewritten. The
+batch size, seed, training data and step count must match the saved run. Once a new stage is complete, older stages
+lose their optimizer and training state, so only the newest stage is resumable, and older stages saved without
+validation (every `save_every_steps` or on `SIGTERM`) are deleted. Validation stages keep their weights for selection
+and export.
+
 ---
 
 ## Step 4 — Export and Run Inference

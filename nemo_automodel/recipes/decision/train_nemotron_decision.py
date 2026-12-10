@@ -32,6 +32,11 @@ the starting checkpoint (step 0) is a saved, selectable stage; backbone fine-tun
 the test split separately; the validation split is not an untouched test. Export a selected stage as a complete
 servable checkpoint with ``examples/decision/export_nemotron_decision.py``.
 
+``train.save_every_steps`` makes training resumable: every stage then also holds the optimizer and LR schedule state
+and the training step, a stage is also saved every that many steps and on SIGTERM, and a relaunch with the same
+``output_dir`` resumes from the newest complete stage. Only the newest stage keeps its training state, and stages saved
+without validation are deleted once a newer stage is complete.
+
 Run with::
 
     automodel examples/decision/nemotron_decision_support_routing_lora.yaml --nproc-per-node 1
@@ -39,6 +44,7 @@ Run with::
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import hashlib
@@ -46,15 +52,22 @@ import json
 import logging
 import math
 import random
+import re
+import shutil
+import signal
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
-from nemo_automodel.components.checkpoint.utils import is_checkpoint_incomplete, read_checkpoint_pointer
+from nemo_automodel.components.checkpoint.utils import (
+    is_checkpoint_incomplete,
+    read_checkpoint_pointer,
+    unwrap_ddp_model,
+)
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.decision.records import (
@@ -82,16 +95,23 @@ from nemo_automodel.components.models.nemotron_decision.serving_prompt import (
     PreparedQuestion,
     readout_token_ids,
 )
+from nemo_automodel.components.training.signal_handler import DistributedSignalHandler
 from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
 from nemo_automodel.components.training.utils import clip_grad_norm
 from nemo_automodel.recipes._dist_utils import create_distributed_setup_from_config
 from nemo_automodel.recipes._typed_config import RecipeConfig
 from nemo_automodel.recipes.base_recipe import BaseRecipe
 
+if TYPE_CHECKING:
+    from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
+
 logger = logging.getLogger(__name__)
 
 MODES = ("eval", "train")
 STAGE_FORMAT = "nemotron-decision-stage-v1"
+TRAIN_STATE = "train_state.json"
+_STAGE_NAME = re.compile(r"step_(\d{8})")
+_PRUNING = ".pruning"
 
 
 def selection_value(correct: int, cross_entropy: float) -> float:
@@ -105,6 +125,105 @@ def selection_value(correct: int, cross_entropy: float) -> float:
         cross_entropy: Mean validation cross-entropy, the evaluator's ``nll`` (clipped to 99).
     """
     return -float(correct) + min(cross_entropy, 99.0) / 100.0
+
+
+def training_position(step: int, steps_per_epoch: int, batch: int) -> tuple[int, int]:
+    """Epoch and read cursor of the training loop after ``step`` completed optimizer steps.
+
+    Each epoch reads ``steps_per_epoch`` windows of ``batch`` decisions from an order shuffled with
+    ``seed + epoch``. After a full epoch the position is the start of the next one, which reads the same next window
+    as the loop's own end-of-epoch rollover.
+
+    Args:
+        step: Completed optimizer steps.
+        steps_per_epoch: Full windows per epoch.
+        batch: Decisions per window (``train.global_batch_size``).
+
+    Returns:
+        The epoch and the index of the next window's first decision in that epoch's order.
+    """
+    return step // steps_per_epoch, (step % steps_per_epoch) * batch
+
+
+def published_stages(output_dir: Path) -> list[tuple[int, Path]]:
+    """Complete ``step_<N>`` stages of a run, oldest first.
+
+    Stages left behind by an interrupted save (still marked incomplete) and in-progress staging directories are
+    skipped.
+
+    Args:
+        output_dir: The run's output directory.
+
+    Returns:
+        ``(step, path)`` of every complete stage, in step order.
+    """
+    if not output_dir.is_dir():
+        return []
+    stages = []
+    for path in output_dir.iterdir():
+        match = _STAGE_NAME.fullmatch(path.name)
+        if match and path.is_dir() and not path.is_symlink() and not is_checkpoint_incomplete(path):
+            stages.append((int(match.group(1)), path))
+    return sorted(stages)
+
+
+def latest_resumable_stage(output_dir: Path) -> Path | None:
+    """The newest complete stage of a run, which a resumable run saves with its training state.
+
+    Args:
+        output_dir: The run's output directory.
+
+    Returns:
+        The stage to resume from, or ``None`` when the directory holds no complete stage.
+
+    Raises:
+        ValueError: If the newest complete stage has no training state (it was saved without
+            ``train.save_every_steps``), so the run cannot continue in this directory.
+    """
+    stages = published_stages(output_dir)
+    if not stages:
+        return None
+    path = stages[-1][1]
+    if not (path / TRAIN_STATE).exists():
+        raise ValueError(
+            f"{path} is the newest stage in {output_dir} but holds no training state (it was saved without "
+            "train.save_every_steps); use a fresh output_dir"
+        )
+    return path
+
+
+def prune_stages(output_dir: Path, newest: Path) -> None:
+    """Drop what a resumable run no longer needs once ``newest`` is a complete stage.
+
+    Every stage older than ``newest`` loses its training state (``train_state.json`` and ``optim/``), so only the
+    newest stage stays resumable, and an older stage saved without validation (a ``save_every_steps`` or SIGTERM
+    stage) is deleted whole: stage selection only reads validation stages. Validation stages keep their weights and
+    ``stage.json``; ``newest`` and the ``LATEST`` and ``LOWEST_VAL`` targets are never touched. A stage is renamed out
+    of the ``step_<N>`` namespace before it is deleted, so an interrupted prune never leaves a partial stage behind.
+
+    Args:
+        output_dir: The run's output directory.
+        newest: The stage just published complete.
+    """
+    for leftover in output_dir.glob(f"step_*{_PRUNING}"):
+        shutil.rmtree(leftover, ignore_errors=True)
+    newest_step = int(_STAGE_NAME.fullmatch(newest.name).group(1))
+    protected = {newest.resolve()}
+    for pointer in ("LATEST", "LOWEST_VAL"):
+        target = read_checkpoint_pointer(output_dir, pointer)
+        if target is not None:
+            protected.add(Path(target).resolve())
+    for step, path in published_stages(output_dir):
+        if step >= newest_step or path.resolve() in protected:
+            continue
+        state = path / TRAIN_STATE
+        if state.exists() and not json.loads(state.read_text()).get("validation_step", True):
+            doomed = path.with_name(path.name + _PRUNING)
+            path.rename(doomed)
+            shutil.rmtree(doomed)
+            continue
+        state.unlink(missing_ok=True)
+        shutil.rmtree(path / "optim", ignore_errors=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -359,16 +478,37 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         return evaluator.summary(), evaluator.predictions()
 
     # ------------------------------------------------------------------ stage I/O
-    def _save_stage(self, path: Path, validation: dict[str, Any] | None) -> None:
-        """Publish the trainable weights (LoRA adapter or consolidated full weights) as an immutable stage."""
+    def _save_stage(
+        self,
+        path: Path,
+        validation: dict[str, Any] | None,
+        *,
+        train_state: dict[str, Any] | None = None,
+        schedulers: list[OptimizerParamScheduler] | None = None,
+    ) -> None:
+        """Publish the trainable weights (LoRA adapter or consolidated full weights) as an immutable stage.
+
+        Args:
+            path: Stage directory.
+            validation: Validation record of the weights, or ``None`` for a stage saved without validation.
+            train_state: Training step and run contract; when set, the stage also holds the optimizer and
+                ``schedulers`` state (after the first step) so training can resume from it.
+            schedulers: LR schedulers saved with the optimizer state of a resumable stage.
+        """
         self.checkpointer.lifecycle.reserve(str(path))
-        self.checkpointer.save_model(self.model, str(path), peft_config=self.peft_config)
+        model = unwrap_ddp_model(self.model)
+        self.checkpointer.save_model(model, str(path), peft_config=self.peft_config)
+        # Before the first step the optimizer has no state, and saving it would initialize it with an extra step.
+        if train_state is not None and train_state["step"] > 0:
+            self.checkpointer.save_optimizer(self.optimizer, model, str(path), schedulers)
         value = selection_value(validation["correct"], validation["nll"]) if validation else None
 
         def write_metadata() -> None:
             (path / "stage.json").write_text(json.dumps({**self.identity, "validation": validation}, indent=2))
             if value is not None:
                 (path / "losses.json").write_text(json.dumps({"selection": value}))
+            if train_state is not None:
+                (path / TRAIN_STATE).write_text(json.dumps(train_state, indent=2))
 
         self.checkpointer.lifecycle.run_coordinator_step(write_metadata, description="write decision stage metadata")
         self.checkpointer.async_wait()
@@ -391,15 +531,85 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         if self.dist_env.is_main:
             logger.info("Initialized weights from stage %s; optimizer and schedule are fresh", path)
 
+    def _resumable_stage(self) -> Path | None:
+        """``latest_resumable_stage`` of the output directory, read on DP rank 0 so every rank takes the same path."""
+        found: list[str | None] = [None, None]
+        if self._get_dp_rank() == 0:
+            try:
+                stage = latest_resumable_stage(self.output_dir)
+            except ValueError as error:
+                found[1] = str(error)
+            else:
+                found[0] = None if stage is None else str(stage)
+        if dist.is_initialized() and self._get_dp_group_size() > 1:
+            dist.broadcast_object_list(found, group_src=0, group=self._get_dp_group())
+        if found[1] is not None:
+            raise ValueError(found[1])
+        return None if found[0] is None else Path(found[0])
+
+    def _resume(
+        self, path: Path, contract: dict[str, Any], schedulers: list[OptimizerParamScheduler]
+    ) -> tuple[int, tuple[dict[str, Any] | None, int]]:
+        """Restore weights, optimizer and LR schedule from a resumable stage and rebuild the best-stage record.
+
+        Args:
+            path: Stage saved with training state.
+            contract: Run settings the saved training state must match (batch, seed, data size, schedule length).
+            schedulers: LR schedulers to restore.
+
+        Returns:
+            The completed step to continue from, and the best validation record so far with its step.
+        """
+        state = json.loads((path / TRAIN_STATE).read_text())
+        mismatched = sorted(key for key in contract if state.get(key) != contract[key])
+        if mismatched:
+            raise ValueError(f"cannot resume from {path}: it was saved with a different {mismatched}")
+        self._load_stage(path)
+        step = int(state["step"])
+        if step > 0:
+            self.checkpointer.load_optimizer(self.optimizer, unwrap_ddp_model(self.model), str(path), schedulers)
+        best: tuple[dict[str, Any] | None, int] = (None, 0)
+        for at, stage in published_stages(self.output_dir):
+            record = json.loads((stage / "stage.json").read_text())["validation"]
+            if record is not None and (
+                best[0] is None
+                or selection_value(record["correct"], record["nll"])
+                < selection_value(best[0]["correct"], best[0]["nll"])
+            ):
+                best = (record, at)
+        if self.dist_env.is_main:
+            # Steps trained after the saved stage are retrained; drop their log rows.
+            for name in ("training.jsonl", "validation.jsonl"):
+                log = self.output_dir / name
+                if log.exists():
+                    rows = [row for row in log.read_text().splitlines() if json.loads(row)["step"] <= step]
+                    log.write_text("".join(row + "\n" for row in rows))
+            logger.info("Resuming training at step %d from %s (optimizer and LR schedule restored)", step, path)
+        return step, best
+
+    def _preemption_signals(self) -> contextlib.AbstractContextManager[DistributedSignalHandler | None]:
+        """SIGTERM handler shared by the DP ranks for a resumable run (``train.save_every_steps``), else none."""
+        if self.cfg.get("train.save_every_steps", None) is None:
+            return contextlib.nullcontext()
+        return DistributedSignalHandler(sig=signal.SIGTERM, group=self._get_dp_group())
+
     # ------------------------------------------------------------------ main loop
     def run_train_validation_loop(self) -> None:
-        """Evaluate (``mode: eval``) or train, then report validation and test metrics of the selected weights."""
+        """Evaluate (``mode: eval``) or train, then report validation and test metrics of the selected weights.
+
+        A resumable run stopped by SIGTERM saves its stage and returns without reports.
+        """
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        selected = None
         if self.mode == "train":
-            self._load_stage(self._train())
-        for split in ("validation", "test"):
-            if split in self.decisions:
-                self._report(split)
+            with self._preemption_signals() as signals:
+                selected = self._train(signals)
+            if selected is not None:
+                self._load_stage(selected)
+        if self.mode == "eval" or selected is not None:
+            for split in ("validation", "test"):
+                if split in self.decisions:
+                    self._report(split)
         self.checkpointer.finalize()
         if dist.is_initialized():
             dist.barrier()
@@ -448,8 +658,16 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         self._log("validation.jsonl", {"step": step, **record})
         return record
 
-    def _train(self) -> Path:
-        """Train; returns the validation-selected stage (the last stage when there is no validation split)."""
+    def _train(self, signals: DistributedSignalHandler | None = None) -> Path | None:
+        """Train; returns the validation-selected stage (the last stage when there is no validation split).
+
+        Args:
+            signals: Preemption handler polled after every step; on a signal the step is saved as a resumable
+                stage and training stops.
+
+        Returns:
+            The selected stage, or ``None`` when a preemption signal stopped training.
+        """
         world = self._get_dp_group_size()
         rank = self._get_dp_rank()
         batch = int(self.cfg.get("train.global_batch_size", 16))
@@ -468,6 +686,18 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         val_every = int(self.cfg.get("train.val_every_steps", 50))
         max_grad_norm = float(self.cfg.get("train.max_grad_norm", 1.0))
         is_lora = self.peft_config is not None
+        save_every = self.cfg.get("train.save_every_steps", None)
+        if save_every is not None:
+            save_every = int(save_every)
+            if save_every <= 0:
+                raise ValueError(f"train.save_every_steps={save_every} must be a positive integer or unset")
+        contract = {
+            "global_batch_size": batch,
+            "seed": self.seed,
+            "train_decisions": len(decisions),
+            "total_steps": total,
+            "canonical_fraction": canonical_fraction,
+        }
 
         step_schedule = StepSchedulerConfig(
             global_batch_size=batch, num_epochs=1, max_steps=total, preemption_signal=None
@@ -496,15 +726,29 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             }
             (self.output_dir / "run_config.json").write_text(json.dumps(config, indent=2))
 
-        start = self._validate(0)
-        # LoRA: the start is a saved, selectable stage (B is zero, so the adapter equals the base). Full fine-tuning
-        # does not save the base weights, so selection is among trained stages, matching LOWEST_VAL.
-        best: tuple[dict[str, Any] | None, int] = (start, 0) if is_lora else (None, 0)
-        if is_lora:
-            self._save_stage(self.output_dir / "step_00000000", start)
+        def save(at: int, record: dict[str, Any] | None, *, validation_step: bool) -> None:
+            path = self.output_dir / f"step_{at:08d}"
+            state = None if save_every is None else {"step": at, "validation_step": validation_step, **contract}
+            self._save_stage(path, record, train_state=state, schedulers=schedulers)
+            if save_every is not None:
+                self.checkpointer.lifecycle.run_coordinator_step(
+                    lambda: prune_stages(self.output_dir, path), description="prune older decision stages"
+                )
+
+        resume = self._resumable_stage() if save_every is not None else None
+        if resume is None:
+            step = 0
+            start = self._validate(0)
+            # LoRA: the start is a saved, selectable stage (B is zero, so the adapter equals the base). Full
+            # fine-tuning does not save the base weights, so selection is among trained stages, matching LOWEST_VAL.
+            best: tuple[dict[str, Any] | None, int] = (start, 0) if is_lora else (None, 0)
+            if is_lora:
+                save(0, start, validation_step=True)
+        else:
+            step, best = self._resume(resume, contract, schedulers)
+        epoch, cursor = training_position(step, steps_per_epoch, batch)
         order = list(range(len(decisions)))
-        random.Random(self.seed).shuffle(order)
-        step, epoch, cursor = 0, 0, 0
+        random.Random(self.seed + epoch).shuffle(order)
         self.model.train()
         while step < total:
             started = time.monotonic()
@@ -571,15 +815,25 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
                     "seconds": round(time.monotonic() - started, 2),
                 },
             )
-            if step % val_every == 0 or step == total:
+            validate = step % val_every == 0 or step == total
+            periodic = save_every is not None and step % save_every == 0
+            if validate:
                 record = self._validate(step)
-                self._save_stage(self.output_dir / f"step_{step:08d}", record)
+                save(step, record, validation_step=True)
                 if record is not None and (
                     best[0] is None
                     or selection_value(record["correct"], record["nll"])
                     < selection_value(best[0]["correct"], best[0]["nll"])
                 ):
                     best = (record, step)
+            elif periodic:
+                save(step, None, validation_step=False)
+            if signals is not None and step < total and any(signals.signals_received()):
+                if not (validate or periodic):
+                    save(step, None, validation_step=False)
+                if self.dist_env.is_main:
+                    logger.info("Preemption signal received: saved a resumable stage at step %d and stopped", step)
+                return None
         if self.dist_env.is_main:
             selected = {"step": best[1], "validation": best[0]}
             (self.output_dir / "selected.json").write_text(json.dumps(selected, indent=2))
